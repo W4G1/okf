@@ -704,6 +704,7 @@ pub fn rename_section(
     let updated_body_text = if doc.body.ends_with('\n') {
         format!("{}\n", new_lines.join("\n"))
     } else {
+        // nosemgrep: okf-lines-join-roundtrip - concept bodies come from Document::parse with frontmatter (bundle.rs), so they are LF already
         new_lines.join("\n")
     };
 
@@ -2013,6 +2014,7 @@ fn extract_section_from_body(
         remaining_lines.push(line.to_string());
     }
 
+    // nosemgrep: okf-lines-join-roundtrip - concept bodies come from Document::parse with frontmatter (bundle.rs), so they are LF already
     let mut new_body = remaining_lines.join("\n");
     if body.ends_with('\n') {
         new_body.push('\n');

@@ -1,0 +1,4 @@
+# opengrep reads this file instead of its default list.
+# Rule test files contain the flagged pattern on purpose; `opengrep test opengrep` checks them.
+/opengrep/
+/target/

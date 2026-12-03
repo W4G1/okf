@@ -475,33 +475,45 @@ where
         }
     }
 
-    let mut out_lines = Vec::new();
+    // Split with the line endings kept, so that every line this function does
+    // not rewrite comes back byte for byte: `lines()` plus `join("\n")` would
+    // turn CRLF into LF and `\r\r\n` into `\r\n`, and so change a body
+    // without reporting a rewrite. The indices match `lines()`, which
+    // `reference_definitions` uses.
+    let mut out = String::with_capacity(body.len());
     let mut fence: Option<char> = None;
 
-    for (line_index, line) in body.lines().enumerate() {
+    for (line_index, raw) in body.split_inclusive('\n').enumerate() {
+        let line = raw
+            .strip_suffix("\r\n")
+            .or_else(|| raw.strip_suffix('\n'))
+            .unwrap_or(raw);
+        let ending = &raw[line.len()..];
         let trimmed_start = line.trim_start();
         if let Some(f) = fence {
             if trimmed_start.starts_with(&f.to_string().repeat(3)) {
                 fence = None;
             }
-            out_lines.push(line.to_string());
+            out.push_str(raw);
             continue;
         }
         if trimmed_start.starts_with("```") {
             fence = Some('`');
-            out_lines.push(line.to_string());
+            out.push_str(raw);
             continue;
         }
         if trimmed_start.starts_with("~~~") {
             fence = Some('~');
-            out_lines.push(line.to_string());
+            out.push_str(raw);
             continue;
         }
 
         match definition_lines.get(&line_index) {
             Some(Some(replacement)) => {
                 let indent = &line[..line.len() - trimmed_start.len()];
-                out_lines.push(format!("{indent}{replacement}"));
+                out.push_str(indent);
+                out.push_str(replacement);
+                out.push_str(ending);
                 continue;
             }
             Some(None) => continue,
@@ -510,14 +522,11 @@ where
 
         let (new_line, count) = rewrite_line_links(line, &mut rewrite_fn, &unlinked_labels);
         total_rewritten += count;
-        out_lines.push(new_line);
+        out.push_str(&new_line);
+        out.push_str(ending);
     }
 
-    let mut result = out_lines.join("\n");
-    if body.ends_with('\n') {
-        result.push('\n');
-    }
-    (result, total_rewritten)
+    (out, total_rewritten)
 }
 
 fn rewrite_line_links<F>(

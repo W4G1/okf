@@ -1,0 +1,37 @@
+rules:
+  - id: okf-lines-join-roundtrip
+    languages: [rust]
+    severity: WARNING
+    message: >-
+      Text is split with str::lines() and rebuilt with join("\n") in the same
+      function. This round trip drops the final newline, and it turns `\r\r\n`
+      into a line ending in a lone `\r` that the join makes into a new `\r\n`,
+      so a second pass changes the text again. okf-core had both bugs in
+      Document parsing (fixed by strip_cr_before_lf and
+      DocumentLayout.blank_tail). Normalize the result with
+      strip_cr_before_lf, keep the original endings with split_inclusive, or
+      mark the site `// nosemgrep: okf-lines-join-roundtrip` with the reason
+      it is safe.
+    metadata:
+      category: correctness
+      references:
+        - crates/okf-core/tests/markdown_rewrite_endings.rs
+    patterns:
+      - pattern: $OUT.join("\n")
+      - pattern-either:
+          - pattern-inside: |
+              let $X = <... $SRC.lines() ...>;
+              ...
+          - pattern-inside: |
+              let $X: $TY = <... $SRC.lines() ...>;
+              ...
+          - pattern-inside: |
+              let mut $X = <... $SRC.lines() ...>;
+              ...
+          - pattern-inside: |
+              let mut $X: $TY = <... $SRC.lines() ...>;
+              ...
+          - pattern-inside: |
+              for $L in <... $SRC.lines() ...> { ... }
+              ...
+      - pattern-not-inside: strip_cr_before_lf(...)
