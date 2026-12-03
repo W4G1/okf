@@ -647,14 +647,15 @@ fn split_key_value(s: &str) -> Option<(String, Option<String>)> {
             i += 1;
             continue;
         }
+        // A quote or a bracket is structure only where a scalar can start: at
+        // the start of the key, or inside a flow collection after a separator.
+        // Elsewhere it is content, as in the plain keys `e"` and `\[`.
+        let token_start =
+            i == 0 || (depth > 0 && matches!(chars[i - 1], ' ' | '\t' | ',' | '[' | '{' | ':'));
         match c {
-            '\'' | '"' => quote = Some(c),
-            '[' | '{' => depth += 1,
-            ']' | '}' => {
-                if depth > 0 {
-                    depth -= 1;
-                }
-            }
+            '\'' | '"' if token_start => quote = Some(c),
+            '[' | '{' if token_start => depth += 1,
+            ']' | '}' if depth > 0 => depth -= 1,
             '#' if depth == 0 && i > 0 && (chars[i - 1] == ' ' || chars[i - 1] == '\t') => {
                 break; // comment region without a preceding separator
             }
@@ -689,9 +690,12 @@ fn parse_inline_value(s: &str, line: usize) -> Result<Value, YamlError> {
             line,
         };
         let v = fp.parse_value()?;
+        let end = fp.pos;
         fp.skip_ws();
-        // Allow a trailing comment after the flow collection.
-        if fp.pos < fp.chars.len() && fp.chars[fp.pos] != '#' {
+        // Allow a trailing comment after the flow collection. YAML needs
+        // whitespace before the `#`: `[]#b` is not a comment.
+        let comment = fp.chars.get(fp.pos) == Some(&'#') && fp.pos > end;
+        if fp.pos < fp.chars.len() && !comment {
             return Err(YamlError {
                 line: line + 1,
                 message: "unexpected content after flow collection".into(),
@@ -744,10 +748,51 @@ fn check_plain_scalar(plain: &str, line: usize) -> Result<(), YamlError> {
             "a plain scalar cannot contain `: `; quote the value: {plain:?}"
         ));
     }
-    match plain.chars().next() {
-        Some('&') => fail(format!("anchors are not supported: {plain:?}")),
-        Some('*') => fail(format!("aliases are not supported: {plain:?}")),
-        Some('!') => fail(format!("tags are not supported: {plain:?}")),
+    check_plain_start(plain, line, false)
+}
+
+/// Rejects a plain scalar that starts with a YAML indicator it may not start
+/// with (YAML 1.2, production `ns-plain-first`).
+///
+/// - `&`, `*` and `!` start an anchor, an alias or a tag, which this parser
+///   does not implement (see the module docs).
+/// - `@` and `` ` `` are reserved; `%` starts a directive; `|` and `>` start
+///   block scalars (handled before a value reaches this check); `,`, `]` and
+///   `}` close or separate flow collections; `#` starts a comment.
+/// - `-`, `?` and `:` may start a plain scalar only when a "safe" character
+///   follows, as in `-1`, `?a` or `:a`. Alone, or before a space (or, in a
+///   flow collection, before a flow indicator), they are indicators.
+fn check_plain_start(plain: &str, line: usize, flow: bool) -> Result<(), YamlError> {
+    let fail = |message: String| {
+        Err(YamlError {
+            line: line + 1,
+            message,
+        })
+    };
+    let mut chars = plain.chars();
+    let Some(first) = chars.next() else {
+        return Ok(());
+    };
+    match first {
+        '&' => fail(format!("anchors are not supported: {plain:?}")),
+        '*' => fail(format!("aliases are not supported: {plain:?}")),
+        '!' => fail(format!("tags are not supported: {plain:?}")),
+        '@' | '`' | '%' | '|' | '>' | ',' | ']' | '}' | '#' | '[' | '{' => fail(format!(
+            "a plain scalar cannot start with `{first}`; quote the value: {plain:?}"
+        )),
+        '-' | '?' | ':' => {
+            let safe = chars.next().is_some_and(|next| {
+                !(next.is_whitespace() || (flow && matches!(next, ',' | '[' | ']' | '{' | '}')))
+            });
+            if safe {
+                Ok(())
+            } else {
+                fail(format!(
+                    "a plain scalar cannot be `{first}` followed by a space or the end; \
+                     quote the value: {plain:?}"
+                ))
+            }
+        }
         _ => Ok(()),
     }
 }
@@ -964,6 +1009,16 @@ impl FlowParser {
         }
     }
 
+    /// Whether `indicator` is at the cursor and acts as an indicator: followed
+    /// by whitespace, a flow indicator, or the end of the collection.
+    fn at_indicator(&self, indicator: char) -> bool {
+        self.chars.get(self.pos) == Some(&indicator)
+            && self
+                .chars
+                .get(self.pos + 1)
+                .is_none_or(|c| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '{' | '}'))
+    }
+
     fn parse_value(&mut self) -> Result<Value, YamlError> {
         self.skip_ws();
         match self.chars.get(self.pos) {
@@ -985,6 +1040,7 @@ impl FlowParser {
                     break;
                 }
                 None => return Err(self.err("unterminated flow sequence")),
+                Some(',') => return Err(self.err("empty entry in flow sequence")),
                 _ => {}
             }
             seq.push(self.parse_value()?);
@@ -1012,9 +1068,20 @@ impl FlowParser {
                     break;
                 }
                 None => return Err(self.err("unterminated flow mapping")),
+                Some(',') => return Err(self.err("empty entry in flow mapping")),
                 _ => {}
             }
-            let key = self.parse_flow_scalar()?;
+            // `? key` is an explicit key; `?` alone (before `:`, `,` or `}`)
+            // is an explicit empty key, as in `{?}`.
+            if self.at_indicator('?') {
+                self.pos += 1;
+                self.skip_ws();
+            }
+            let key = if matches!(self.chars.get(self.pos), Some(':' | ',' | '}')) {
+                Value::Null
+            } else {
+                self.parse_flow_scalar()?
+            };
             self.skip_ws();
             // A key with no `: value` is a null-valued entry, as in YAML.
             let value = if self.chars.get(self.pos) == Some(&':') {
@@ -1080,14 +1147,19 @@ impl FlowParser {
             match self.chars[self.pos] {
                 ',' | ']' | '}' => break,
                 ':' if is_separator_colon(&self.chars, self.pos) => break,
+                // Inside a flow collection `[` and `{` are indicators, never
+                // part of a plain scalar (YAML 1.2, `ns-plain-safe(c)`).
+                '[' | '{' if self.pos > start => {
+                    return Err(self.err(
+                        "a plain scalar in a flow collection cannot contain `[` or `{`; quote it",
+                    ));
+                }
                 _ => self.pos += 1,
             }
         }
         let raw: String = self.chars[start..self.pos].iter().collect();
         let plain = raw.trim();
-        if matches!(plain.chars().next(), Some('&' | '*' | '!')) {
-            check_plain_scalar(plain, self.line)?;
-        }
+        check_plain_start(plain, self.line, true)?;
         Ok(interpret_plain(plain))
     }
 }
