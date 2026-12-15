@@ -38,6 +38,21 @@ pub(crate) fn is_delimiter(line: &str) -> bool {
     line.trim_end() == FRONTMATTER_DELIM
 }
 
+/// Removes each run of `\r` that directly precedes a `\n`. Other `\r`
+/// characters, such as one at the end of the text, stay.
+fn strip_cr_before_lf(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '\n' {
+            while out.ends_with('\r') {
+                out.pop();
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// The UTF-8 byte order mark some editors write at the start of a file.
 const BOM: char = '\u{feff}';
 
@@ -69,7 +84,8 @@ impl Document {
     /// # Line endings
     ///
     /// Without frontmatter, the body is kept verbatim. With frontmatter,
-    /// the body and YAML are read as LF text, as in the reference parser,
+    /// the body and YAML are read as LF text, as in the reference parser
+    /// (a `\r` directly before a line ending is dropped with it),
     /// but the opening delimiter's line ending and the blank separator are
     /// remembered. [`Document::serialize`] restores them on a rewrite;
     /// [`Document::serialize_canonical`] deliberately emits LF.
@@ -110,17 +126,27 @@ impl Document {
                 out
             });
         let mut frontmatter = Frontmatter::parse(&fm_text)?;
+
+        // `lines()` splits at `\n` and `\r\n`, so a lone `\r` before a CRLF
+        // (`\r\r\n`) leaves a line ending in `\r`, and joining with `\n`
+        // makes a new `\r\n`. The body is LF text: drop every `\r` that ends
+        // up before a `\n`, or the next parse would change the body again.
+        let joined = strip_cr_before_lf(&lines[end_idx + 1..].join("\n"));
+        // The blank separator is the leading newline removed here, or a single
+        // empty line that the join above reduced to nothing.
+        let blank_separator = joined.starts_with('\n') || lines.get(end_idx + 1) == Some(&"");
+        let body = joined
+            .strip_prefix('\n')
+            .map(str::to_string)
+            .unwrap_or(joined);
+
         frontmatter.document_layout = Some(DocumentLayout {
-            blank_separator: lines.get(end_idx + 1) == Some(&""),
+            blank_separator,
             crlf: text
                 .split_once('\n')
                 .is_some_and(|(first, _)| first.ends_with('\r')),
+            blank_tail: text.ends_with('\n') && body.ends_with('\n'),
         });
-
-        let mut body = lines[end_idx + 1..].join("\n");
-        if let Some(stripped) = body.strip_prefix('\n') {
-            body = stripped.to_string();
-        }
 
         Ok(Self { frontmatter, body })
     }
@@ -140,11 +166,15 @@ impl Document {
     }
 
     /// Serializes the document back to text: frontmatter delimited by `---`,
-    /// then the body (terminated by a newline). Parsed documents keep their
-    /// blank separator and LF or CRLF line endings; new documents use a blank
-    /// separator and LF. An empty body does not gain a separator, but keeps
-    /// one that was present when parsed. If the frontmatter is empty, only
-    /// the body is emitted.
+    /// then the body (terminated by a newline, unless it ends with a lone
+    /// carriage return, which a newline would turn into a CRLF line ending).
+    /// Blank lines at the end of a parsed body are kept. Parsed documents keep
+    /// their blank separator and LF or CRLF line endings; new documents use a
+    /// blank separator and LF. An empty body does not gain a separator, but
+    /// keeps one that was present when parsed. If the frontmatter is empty,
+    /// only the body is emitted, unless the body starts with a `---` line:
+    /// then an empty block is written in front of it, so the next read does
+    /// not take that line for an opening delimiter.
     ///
     /// Frontmatter entries whose value has not changed since the document was
     /// parsed are written back exactly as they were, so a rewrite touches only
@@ -168,14 +198,34 @@ impl Document {
     }
 
     fn serialize_with(&self, frontmatter_yaml: &str, canonical: bool) -> String {
-        let body = if self.body.is_empty() || self.body.ends_with('\n') {
+        let layout = self.frontmatter.document_layout;
+        // `parse` drops the body's final newline. Add it back: always when the
+        // body does not end with one, and also when the parsed body ended in a
+        // blank line, so blank lines at the end survive every rewrite.
+        let blank_tail = layout.is_some_and(|layout| layout.blank_tail);
+        // A lone `\r` at the end stays last: a `\n` after it would form a CRLF
+        // line ending, and the next parse would drop the `\r` with it.
+        let body = if self.body.is_empty()
+            || self.body.ends_with('\r')
+            || (self.body.ends_with('\n') && !blank_tail)
+        {
             self.body.clone()
         } else {
             format!("{}\n", self.body)
         };
-        let layout = self.frontmatter.document_layout;
-        let text = if self.frontmatter.is_empty() {
+        let text = if self.frontmatter.is_empty() && !Self::has_frontmatter_block(&body) {
             body
+        } else if self.frontmatter.is_empty() {
+            // The body itself starts with a `---` line. Written alone, that
+            // line would open a frontmatter block on the next read, so keep an
+            // empty block in front of it.
+            let has_separator = if canonical {
+                true
+            } else {
+                layout.is_some_and(|layout| layout.blank_separator)
+            };
+            let separator = if has_separator { "\n" } else { "" };
+            format!("{FRONTMATTER_DELIM}\n{FRONTMATTER_DELIM}\n{separator}{body}")
         } else {
             let has_separator = if canonical {
                 !body.is_empty()

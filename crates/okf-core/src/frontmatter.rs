@@ -159,6 +159,10 @@ pub struct Frontmatter {
 pub(crate) struct DocumentLayout {
     pub blank_separator: bool,
     pub crlf: bool,
+    /// The body ended in a blank line. Parsing drops the body's final newline,
+    /// so for such a body the serializer must add one back even though the
+    /// body still ends with `\n`; otherwise each rewrite loses a blank line.
+    pub blank_tail: bool,
 }
 
 /// The original text of a parsed frontmatter block, entry by entry, with the

@@ -202,6 +202,7 @@ pub fn extract_fenced_code_blocks(markdown: &str) -> Vec<FencedCodeBlock> {
 
             if is_close {
                 in_fence = false;
+                // nosemgrep: okf-lines-join-roundtrip - the joined code is only syntax-checked, never written back
                 let code = block_lines.join("\n");
                 blocks.push(FencedCodeBlock {
                     language: lang.take(),

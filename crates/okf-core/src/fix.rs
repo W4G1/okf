@@ -675,6 +675,7 @@ fn migrate_body_citations(body: &str, citations: &[Citation]) -> String {
     while out_lines.last().is_some_and(|l| l.trim().is_empty()) {
         out_lines.pop();
     }
+    // nosemgrep: okf-lines-join-roundtrip - LF output by design; tests/fix_idempotent.rs checks that a second pass changes nothing
     let mut result = out_lines.join("\n");
     if !result.is_empty() {
         result.push('\n');
@@ -738,6 +739,7 @@ fn fence_indented_computation(body: &str, language: Option<&str>) -> Option<Stri
     }
     out.push(fence.to_string());
     out.extend(lines[end..].iter().map(ToString::to_string));
+    // nosemgrep: okf-lines-join-roundtrip - LF output by design; tests/fix_idempotent.rs checks that a second pass changes nothing
     let mut result = out.join("\n");
     if body.ends_with('\n') {
         result.push('\n');
@@ -759,6 +761,7 @@ fn tag_computation_block(body: &str, runtime: &str) -> (String, bool) {
     let line = &lines[fence.line];
     let indent = &line[..line.len() - line.trim_start().len()];
     lines[fence.line] = format!("{indent}{}{runtime}", fence.marker);
+    // nosemgrep: okf-lines-join-roundtrip - LF output by design; tests/fix_idempotent.rs checks that a second pass changes nothing
     let mut result = lines.join("\n");
     if body.ends_with('\n') {
         result.push('\n');
@@ -791,6 +794,7 @@ fn clean_body_whitespace(body: &str) -> (String, bool) {
         out_lines.pop();
     }
 
+    // nosemgrep: okf-lines-join-roundtrip - LF output by design; tests/fix_idempotent.rs checks that a second pass changes nothing
     let mut result = out_lines.join("\n");
     if !result.is_empty() {
         result.push('\n');
@@ -847,13 +851,14 @@ pub fn remediate_log(text: &str, options: &FixOptions) -> (String, Vec<Remediati
 }
 
 /// Returns `text` without its leading frontmatter block and the blank lines
-/// that follow it.
+/// that follow it. Every remaining line keeps its own line ending, so a CRLF
+/// log stays CRLF and nothing but the block changes.
 fn strip_frontmatter_block(text: &str) -> String {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut lines = body.lines();
+    let mut lines = body.split_inclusive('\n');
     if lines
         .next()
-        .is_none_or(|line| !crate::document::is_delimiter(line))
+        .is_none_or(|line| !crate::document::is_delimiter(line_content(line)))
     {
         return text.to_string();
     }
@@ -862,7 +867,7 @@ fn strip_frontmatter_block(text: &str) -> String {
     for line in lines {
         if closed {
             rest.push(line);
-        } else if crate::document::is_delimiter(line) {
+        } else if crate::document::is_delimiter(line_content(line)) {
             closed = true;
         }
     }
@@ -873,11 +878,19 @@ fn strip_frontmatter_block(text: &str) -> String {
         .iter()
         .position(|line| !line.trim().is_empty())
         .unwrap_or(rest.len());
-    let mut out = rest[first_content..].join("\n");
-    if !out.is_empty() {
+    let mut out = rest[first_content..].concat();
+    if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
     out
+}
+
+/// Returns a line from `split_inclusive('\n')` without its `\n` or `\r\n`,
+/// which is what `str::lines` yields for it.
+fn line_content(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
 }
 
 /// Remediation report for a single file.
